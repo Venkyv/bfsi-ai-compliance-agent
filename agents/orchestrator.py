@@ -155,6 +155,18 @@ def diarise_node(state: CallAnalysisState) -> dict:
         }
 
 
+# ── Routing ────────────────────────────────────────────────────────────────────
+
+def route_after_diarise(state: CallAnalysisState) -> str:
+    """
+    Skip the four LLM agents when there is no transcript to analyse.
+    Risk scoring then fails closed (MEDIUM, QA review) instead of the agents
+    inventing findings about an empty call.
+    """
+    text = state.get("formatted_transcript") or state.get("raw_transcript") or ""
+    return "analyse" if text.strip() else "skip"
+
+
 # ── Graph builder ──────────────────────────────────────────────────────────────
 
 def build_graph() -> StateGraph:
@@ -179,7 +191,11 @@ def build_graph() -> StateGraph:
     graph.add_edge(START,                  "prepare")
     graph.add_edge("prepare",              "transcribe")
     graph.add_edge("transcribe",           "diarise")
-    graph.add_edge("diarise",              "fraud_agent")
+    graph.add_conditional_edges(
+        "diarise",
+        route_after_diarise,
+        {"analyse": "fraud_agent", "skip": "risk_scoring"},
+    )
     graph.add_edge("fraud_agent",          "compliance_agent")
     graph.add_edge("compliance_agent",     "vulnerability_agent")
     graph.add_edge("vulnerability_agent",  "agent_behaviour")

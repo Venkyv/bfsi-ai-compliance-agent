@@ -43,6 +43,61 @@ class VulnerabilityType(str, Enum):
     ELDERLY_AT_RISK = "ELDERLY_AT_RISK"
 
 
+# ── Decision contract ─────────────────────────────────────────────────────────
+# The single, final verdict for a call. The eval harness (evals/run_evals.py)
+# scores exactly these three fields, using exactly these labels.
+
+class PrimaryCategory(str, Enum):
+    APP_FRAUD = "APP_FRAUD"
+    MIS_SELLING = "MIS_SELLING"
+    VULNERABILITY = "VULNERABILITY"
+    DATA_PROTECTION = "DATA_PROTECTION"
+    OTHER_COMPLIANCE = "OTHER_COMPLIANCE"
+    AGENT_CONDUCT = "AGENT_CONDUCT"
+    NONE = "NONE"
+
+
+class RiskLevel(str, Enum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
+class Action(str, Enum):
+    IMMEDIATE_INTERVENTION = "IMMEDIATE_INTERVENTION"
+    ESCALATE_SAME_DAY = "ESCALATE_SAME_DAY"
+    QA_REVIEW = "QA_REVIEW"
+    NO_ACTION = "NO_ACTION"
+
+
+RISK_RANK = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2, RiskLevel.CRITICAL: 3}
+
+ACTION_FOR_RISK = {
+    RiskLevel.CRITICAL: Action.IMMEDIATE_INTERVENTION,
+    RiskLevel.HIGH: Action.ESCALATE_SAME_DAY,
+    RiskLevel.MEDIUM: Action.QA_REVIEW,
+    RiskLevel.LOW: Action.NO_ACTION,
+}
+
+
+class PaymentStatus(str, Enum):
+    """Where the money is, for fraud calls. Drives CRITICAL vs HIGH."""
+    PENDING = "PENDING"        # customer wants to pay / payment not yet sent
+    COMPLETED = "COMPLETED"    # money already left the account
+    STOPPED = "STOPPED"        # payment cancelled or blocked on this call
+    NONE = "NONE"              # no payment discussed
+    UNKNOWN = "UNKNOWN"
+
+
+class ComplianceIssue(str, Enum):
+    """The main type of compliance breach, so mis-selling and data protection can be told apart."""
+    MIS_SELLING = "MIS_SELLING"
+    DATA_PROTECTION = "DATA_PROTECTION"
+    OTHER = "OTHER"
+    NONE = "NONE"
+
+
 # ── Normalisers ───────────────────────────────────────────────────────────────
 # LLMs do not reliably return exact enum values, and the output style changes
 # when the model is swapped. These map free text onto the fixed enums so one
@@ -136,6 +191,28 @@ class FraudFindings(BaseModel):
     confidence_score: float = Field(ge=0.0, le=1.0, description="0.0 = no confidence, 1.0 = certain")
     findings: list[Finding] = Field(default_factory=list)
     summary: str = Field(description="One-sentence summary of fraud assessment")
+    payment_status: PaymentStatus = Field(
+        default=PaymentStatus.UNKNOWN,
+        description="PENDING if money has not left yet, COMPLETED if sent, STOPPED if cancelled on this call",
+    )
+
+    @field_validator("payment_status", mode="before")
+    @classmethod
+    def normalise_payment_status(cls, v):
+        text = _clean(v)
+        if text in PaymentStatus.__members__:
+            return PaymentStatus[text]
+        if any(k in text for k in ("STOP", "CANCEL", "BLOCK", "PREVENT")):
+            return PaymentStatus.STOPPED
+        if any(k in text for k in ("NOT_YET", "NOT_SENT", "NOT_MADE", "NOT_PROCESSED", "YET_TO")):
+            return PaymentStatus.PENDING
+        if any(k in text for k in ("COMPLET", "SENT", "PAID", "PROCESSED", "MADE")):
+            return PaymentStatus.COMPLETED
+        if any(k in text for k in ("PEND", "REQUEST", "INTEND", "ATTEMPT", "ABOUT")):
+            return PaymentStatus.PENDING
+        if text in ("", "NULL", "N/A", "NA"):
+            return PaymentStatus.UNKNOWN
+        return PaymentStatus.UNKNOWN
 
     @field_validator("fraud_type", mode="before")
     @classmethod
@@ -167,6 +244,24 @@ class ComplianceFindings(BaseModel):
         description="List of disclosures that should have been made but weren't"
     )
     summary: str = Field(description="One-sentence summary of compliance assessment")
+    primary_issue: ComplianceIssue = Field(
+        default=ComplianceIssue.NONE,
+        description="Main breach type: MIS_SELLING, DATA_PROTECTION, OTHER or NONE",
+    )
+
+    @field_validator("primary_issue", mode="before")
+    @classmethod
+    def normalise_primary_issue(cls, v):
+        text = _clean(v)
+        if text in ComplianceIssue.__members__:
+            return ComplianceIssue[text]
+        if any(k in text for k in ("SELL", "SUITAB", "RISK_FREE", "GUARANTEE", "PRESSURE", "ADVICE", "INVEST")):
+            return ComplianceIssue.MIS_SELLING
+        if any(k in text for k in ("DATA", "GDPR", "PRIVACY", "DISCLOS", "VERIF", "ID&V", "IDV")):
+            return ComplianceIssue.DATA_PROTECTION
+        if text in ("", "NULL", "N/A", "NA", "NONE"):
+            return ComplianceIssue.NONE
+        return ComplianceIssue.OTHER
 
 
 class VulnerabilityFindings(BaseModel):
@@ -174,6 +269,10 @@ class VulnerabilityFindings(BaseModel):
     vulnerability_type: Optional[VulnerabilityType] = None
     findings: list[Finding] = Field(default_factory=list)
     escalation_required: bool = Field(description="True if case needs immediate human review")
+    agent_response_adequate: bool = Field(
+        default=False,
+        description="True if the bank agent recognised the vulnerability and responded appropriately",
+    )
     summary: str = Field(description="One-sentence summary of vulnerability assessment")
 
     @field_validator("vulnerability_type", mode="before")
@@ -214,6 +313,27 @@ class RiskScore(BaseModel):
         description="Short flags for dashboard e.g. ['APP_FRAUD_SUSPECTED', 'VULNERABLE_CUSTOMER']"
     )
     immediate_action_required: bool
+    decision: Optional["Decision"] = Field(
+        default=None,
+        description="Final verdict scored by the eval harness: category, risk level and action",
+    )
+
+
+class Decision(BaseModel):
+    primary_category: PrimaryCategory
+    risk_level: RiskLevel
+    action: Action
+    rationale: list[str] = Field(
+        default_factory=list,
+        description="Rules that fired, in order, so every decision can be traced",
+    )
+    complete: bool = Field(
+        default=True,
+        description="False if any analysis agent failed or the transcript was unusable",
+    )
+
+
+RiskScore.model_rebuild()
 
 
 # ── Final audit report ────────────────────────────────────────────────────────

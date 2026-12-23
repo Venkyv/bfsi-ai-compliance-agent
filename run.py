@@ -85,6 +85,16 @@ def print_results(state: dict, elapsed: float) -> None:
     _section("RISK SCORE SUMMARY")
     if risk:
         score_col = "red" if risk.rag_status.value == "RED" else ("yellow" if risk.rag_status.value == "AMBER" else "green")
+        decision = getattr(risk, "decision", None)
+        if decision:
+            print(f"\n  {_c('DECISION', 'bold')}")
+            print(f"  Category        : {_c(decision.primary_category.value, score_col)}")
+            print(f"  Risk level      : {_c(decision.risk_level.value, score_col)}")
+            print(f"  Action          : {_c(decision.action.value, score_col)}")
+            if not decision.complete:
+                print(f"  {_c('⚠ Incomplete analysis — manual review required', 'red')}")
+            for reason in decision.rationale:
+                print(f"    · {reason}")
         print(f"\n  Composite Score : {_c(str(risk.composite_score) + '/100', score_col)}")
         print(f"  RAG Status      : {_rag(risk.rag_status)}")
         print(f"\n  Fraud Score         : {risk.fraud_score}/100")

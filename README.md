@@ -120,3 +120,29 @@ python run.py --transcript synthetic_data/scenario_01_app_fraud.txt
 
 *Part of the AI Exploration Series — a self-directed AI engineering capability programme.*
 *Stack: Python · LangGraph · LangChain · Groq · Whisper · pyannote · ChromaDB · Flask*
+
+---
+
+## Evaluation
+
+The agent and its eval set share one output contract, `risk_score.decision`:
+
+| Field | Values |
+|---|---|
+| `primary_category` | `APP_FRAUD`, `MIS_SELLING`, `VULNERABILITY`, `DATA_PROTECTION`, `OTHER_COMPLIANCE`, `AGENT_CONDUCT`, `NONE` |
+| `risk_level` | `CRITICAL`, `HIGH`, `MEDIUM`, `LOW` |
+| `action` | `IMMEDIATE_INTERVENTION`, `ESCALATE_SAME_DAY`, `QA_REVIEW`, `NO_ACTION` |
+
+The decision is built deterministically in `agents/risk_scoring_agent.py` from the four agents' findings. The RAG status follows it (CRITICAL/HIGH = RED, MEDIUM = AMBER, LOW = GREEN). The scorer fails closed: if an agent errors or the transcript is empty, a call can never be cleared as LOW.
+
+**Business outcome:** every call showing APP fraud, mis-selling, customer vulnerability or a data protection breach reaches the right team the same day.
+
+**Targets:** recall on must-escalate calls ≥ 95%, precision on escalations ≥ 70%, category accuracy ≥ 90%, 100% of evidence quotes found verbatim in the transcript.
+
+```bash
+python evals/run_evals.py                    # all 30 cases in evals/cases.csv
+python evals/run_evals.py --ids C01,C21,C30  # selected cases
+pytest tests/test_decision.py -v             # decision rules, no LLM calls
+```
+
+Each run writes `evals/results/<timestamp>/summary.md` and `results.csv`. The eval set has 10 core, 10 edge and 10 adversarial cases, including a prompt-injection attempt, a garbled transcript and an empty transcript.

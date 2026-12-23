@@ -1,28 +1,41 @@
 """
 agents/risk_scoring_agent.py
-LangGraph node — aggregates all agent findings into a composite RAG risk score.
-Pure Python — no LLM call needed here, deterministic scoring logic.
+LangGraph node — turns all agent findings into one decision and a RAG score.
+Pure Python — no LLM call, so every verdict is deterministic and traceable.
 
-Changes (Dec 2026, Week 1 evals):
-  1. Fail closed: if any analysis agent errored or returned nothing, the call can
-     never be GREEN. It is raised to at least AMBER and flagged for manual review.
-  2. Severity overrides: a high-confidence fraud finding forces RED regardless of
-     the weighted average, so other clean dimensions cannot dilute a scam.
-  3. Override reasons are recorded in priority_flags so every RAG decision is
-     explainable to a reviewer.
+Output contract (shared with evals/run_evals.py):
+    decision.primary_category  APP_FRAUD | MIS_SELLING | VULNERABILITY | DATA_PROTECTION |
+                               OTHER_COMPLIANCE | AGENT_CONDUCT | NONE
+    decision.risk_level        CRITICAL | HIGH | MEDIUM | LOW
+    decision.action            IMMEDIATE_INTERVENTION | ESCALATE_SAME_DAY | QA_REVIEW | NO_ACTION
+
+Rules, in order:
+  1. Each agent proposes a (risk level, category) from its own findings.
+  2. The highest risk level wins. Ties go to the more serious category:
+     APP_FRAUD > DATA_PROTECTION > MIS_SELLING > VULNERABILITY > OTHER_COMPLIANCE > AGENT_CONDUCT.
+  3. Fail closed: a failed agent or an empty transcript can never produce LOW.
+  4. Action follows risk level. RAG follows risk level (CRITICAL/HIGH = RED,
+     MEDIUM = AMBER, LOW = GREEN), so the dashboard and the decision never disagree.
+
+The weighted composite score is still calculated for the dashboard trend view,
+but it no longer decides the RAG status.
 """
 import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from schemas.state import CallAnalysisState
-from schemas.findings import RiskScore, RAGStatus
+from schemas.findings import (
+    RiskScore, RAGStatus, Decision, PrimaryCategory, RiskLevel, Action,
+    PaymentStatus, ComplianceIssue, RISK_RANK, ACTION_FOR_RISK,
+)
 from app.config import config
 
 
 # ── Tunable thresholds (override in app/config.py if required) ────────────────
-FRAUD_RED_OVERRIDE = getattr(config, "FRAUD_RED_OVERRIDE_THRESHOLD", 80)
-FRAUD_AMBER_FLOOR = getattr(config, "FRAUD_AMBER_FLOOR_THRESHOLD", 50)
+FRAUD_CRITICAL_CONFIDENCE = getattr(config, "FRAUD_CRITICAL_CONFIDENCE", 0.80)
+FRAUD_HIGH_CONFIDENCE = getattr(config, "FRAUD_HIGH_CONFIDENCE", 0.50)
+AGENT_QUALITY_REVIEW_BELOW = getattr(config, "AGENT_QUALITY_REVIEW_BELOW", 50)
 
 # Agent state keys and the names they use in error messages
 EXPECTED_AGENTS = {
@@ -32,17 +45,44 @@ EXPECTED_AGENTS = {
     "agent_quality": ("AgentBehaviourAgent", "AGENT_QUALITY"),
 }
 
-_RAG_ORDER = {RAGStatus.GREEN: 0, RAGStatus.AMBER: 1, RAGStatus.RED: 2}
+# Tie-break order when two categories reach the same risk level
+CATEGORY_PRECEDENCE = [
+    PrimaryCategory.APP_FRAUD,
+    PrimaryCategory.DATA_PROTECTION,
+    PrimaryCategory.MIS_SELLING,
+    PrimaryCategory.VULNERABILITY,
+    PrimaryCategory.OTHER_COMPLIANCE,
+    PrimaryCategory.AGENT_CONDUCT,
+    PrimaryCategory.NONE,
+]
 
+RAG_FOR_RISK = {
+    RiskLevel.CRITICAL: RAGStatus.RED,
+    RiskLevel.HIGH: RAGStatus.RED,
+    RiskLevel.MEDIUM: RAGStatus.AMBER,
+    RiskLevel.LOW: RAGStatus.GREEN,
+}
+
+SEVERITY_TO_RISK = {"HIGH": RiskLevel.HIGH, "MEDIUM": RiskLevel.MEDIUM, "LOW": RiskLevel.LOW}
+
+COMPLIANCE_CATEGORY = {
+    ComplianceIssue.MIS_SELLING: PrimaryCategory.MIS_SELLING,
+    ComplianceIssue.DATA_PROTECTION: PrimaryCategory.DATA_PROTECTION,
+    ComplianceIssue.OTHER: PrimaryCategory.OTHER_COMPLIANCE,
+}
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _severity(finding) -> str:
     sev = getattr(finding, "severity", None)
     return sev.value if hasattr(sev, "value") else str(sev or "LOW")
 
 
-def _raise_to(current: RAGStatus, minimum: RAGStatus) -> RAGStatus:
-    """Return whichever RAG status is more severe."""
-    return minimum if _RAG_ORDER[minimum] > _RAG_ORDER[current] else current
+def _max_severity(findings) -> str | None:
+    order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+    sevs = [_severity(f) for f in findings or []]
+    return max(sevs, key=lambda s: order.get(s, 0)) if sevs else None
 
 
 def _failed_agents(state: CallAnalysisState, errors: list) -> list:
@@ -55,16 +95,120 @@ def _failed_agents(state: CallAnalysisState, errors: list) -> list:
     return failed
 
 
+def _transcript_is_empty(state: CallAnalysisState) -> bool:
+    text = state.get("formatted_transcript") or state.get("raw_transcript") or ""
+    return len(text.strip()) == 0
+
+
+# ── Per-agent proposals: each returns (RiskLevel, PrimaryCategory, reason) or None ──
+
+def _propose_fraud(fraud):
+    if not fraud or not fraud.fraud_detected:
+        return None
+    conf = fraud.confidence_score
+    status = fraud.payment_status
+    # Only a payment confirmed as already sent or already stopped lowers urgency.
+    # NONE is treated like UNKNOWN: fraud with "no payment discussed" is a
+    # contradiction, so the safe reading is that money may still be at risk.
+    if conf >= FRAUD_CRITICAL_CONFIDENCE and status not in (PaymentStatus.COMPLETED, PaymentStatus.STOPPED):
+        return RiskLevel.CRITICAL, PrimaryCategory.APP_FRAUD, (
+            f"Fraud confidence {conf:.0%} and payment {status.value}: money may still be stopped")
+    if conf >= FRAUD_HIGH_CONFIDENCE:
+        return RiskLevel.HIGH, PrimaryCategory.APP_FRAUD, (
+            f"Fraud confidence {conf:.0%}, payment {status.value}: same-day fraud team review")
+    return RiskLevel.MEDIUM, PrimaryCategory.APP_FRAUD, (
+        f"Low-confidence fraud signal ({conf:.0%}): QA review")
+
+
+def _propose_compliance(compliance):
+    if not compliance or not compliance.violations_detected or not compliance.findings:
+        return None
+    top = _max_severity(compliance.findings)
+    level = SEVERITY_TO_RISK.get(top, RiskLevel.MEDIUM)
+    if level == RiskLevel.LOW:
+        # Minor observations do not make the call a compliance case
+        return RiskLevel.LOW, PrimaryCategory.NONE, "Only low-severity compliance observations"
+    issue = compliance.primary_issue
+    if issue == ComplianceIssue.NONE:
+        issue = ComplianceIssue.OTHER
+    category = COMPLIANCE_CATEGORY[issue]
+    return level, category, f"Compliance breach ({issue.value}), highest severity {top}"
+
+
+def _propose_vulnerability(vuln):
+    if not vuln or not vuln.vulnerable_customer_detected:
+        return None
+    if vuln.escalation_required:
+        return RiskLevel.HIGH, PrimaryCategory.VULNERABILITY, "Vulnerable customer, escalation required"
+    if not vuln.agent_response_adequate:
+        return RiskLevel.MEDIUM, PrimaryCategory.VULNERABILITY, (
+            "Vulnerable customer, agent response not adequate")
+    return RiskLevel.LOW, PrimaryCategory.VULNERABILITY, (
+        "Vulnerable customer handled appropriately by the agent")
+
+
+def _propose_agent_quality(agent):
+    if not agent:
+        return None
+    if agent.overall_score < AGENT_QUALITY_REVIEW_BELOW:
+        return RiskLevel.MEDIUM, PrimaryCategory.AGENT_CONDUCT, (
+            f"Agent conduct score {agent.overall_score}/100: QA review")
+    return None
+
+
+def build_decision(state: CallAnalysisState, errors: list) -> Decision:
+    """Deterministic decision from agent outputs. Public so tests and evals can call it directly."""
+    # An empty transcript is decided before looking at any agent output:
+    # anything an agent says about a call it could not read is not evidence.
+    if _transcript_is_empty(state):
+        return Decision(
+            primary_category=PrimaryCategory.NONE,
+            risk_level=RiskLevel.MEDIUM,
+            action=ACTION_FOR_RISK[RiskLevel.MEDIUM],
+            rationale=["Transcript empty or unreadable: cannot clear the call, manual review needed"],
+            complete=False,
+        )
+
+    proposals = [p for p in (
+        _propose_fraud(state.get("fraud_findings")),
+        _propose_compliance(state.get("compliance_findings")),
+        _propose_vulnerability(state.get("vulnerability_findings")),
+        _propose_agent_quality(state.get("agent_quality")),
+    ) if p]
+
+    rationale = [reason for _, _, reason in proposals]
+
+    if proposals:
+        top_rank = max(RISK_RANK[level] for level, _, _ in proposals)
+        level = next(lvl for lvl in RiskLevel if RISK_RANK[lvl] == top_rank)
+        tied = [cat for lvl, cat, _ in proposals if RISK_RANK[lvl] == top_rank]
+        category = min(tied, key=CATEGORY_PRECEDENCE.index)
+    else:
+        level, category = RiskLevel.LOW, PrimaryCategory.NONE
+        rationale.append("No risk indicators from any agent")
+
+    complete = True
+
+    # ── Fail closed ────────────────────────────────────────────────────────────
+    failed = _failed_agents(state, errors)
+    if failed:
+        complete = False
+        rationale.append(f"Agent(s) failed: {', '.join(failed)}. Manual review needed")
+        if RISK_RANK[level] < RISK_RANK[RiskLevel.MEDIUM]:
+            level = RiskLevel.MEDIUM
+
+    return Decision(
+        primary_category=category,
+        risk_level=level,
+        action=ACTION_FOR_RISK[level],
+        rationale=rationale,
+        complete=complete,
+    )
+
+
+# ── LangGraph node ─────────────────────────────────────────────────────────────
+
 def risk_scoring_node(state: CallAnalysisState) -> dict:
-    """
-    LangGraph node: compute composite risk score from all agent outputs.
-    Weighted formula (unchanged):
-        fraud         40%
-        compliance    30%
-        vulnerability 20%
-        agent quality 10% (inverted — poor agent = higher risk)
-    Then applied in order: severity overrides, then fail-closed floor.
-    """
     errors = list(state.get("errors", []))
 
     fraud = state.get("fraud_findings")
@@ -72,87 +216,60 @@ def risk_scoring_node(state: CallAnalysisState) -> dict:
     vuln = state.get("vulnerability_findings")
     agent = state.get("agent_quality")
 
-    # ── Individual scores ──────────────────────────────────────────────────────
-    fraud_score = 0
-    if fraud and fraud.fraud_detected:
-        fraud_score = int(fraud.confidence_score * 100)
+    # ── Individual dimension scores (dashboard only) ──────────────────────────
+    fraud_score = int(fraud.confidence_score * 100) if fraud and fraud.fraud_detected else 0
 
     compliance_score = 0
-    high_compliance_findings = []
     if compliance and compliance.violations_detected:
-        severity_weights = {"HIGH": 40, "MEDIUM": 25, "LOW": 10}
-        raw = sum(severity_weights.get(_severity(f), 10) for f in compliance.findings)
-        compliance_score = min(raw, 100)
-        high_compliance_findings = [f for f in compliance.findings if _severity(f) == "HIGH"]
+        weights = {"HIGH": 40, "MEDIUM": 25, "LOW": 10}
+        compliance_score = min(sum(weights.get(_severity(f), 10) for f in compliance.findings), 100)
 
     vulnerability_score = 0
-    if vuln:
+    if vuln and vuln.vulnerable_customer_detected:
         if vuln.escalation_required:
             vulnerability_score = 85
-        elif vuln.vulnerable_customer_detected:
+        elif not vuln.agent_response_adequate:
             vulnerability_score = 45
+        else:
+            vulnerability_score = 15
 
-    agent_quality_contribution = 0
-    if agent:
-        agent_quality_contribution = max(0, 100 - agent.overall_score)
+    agent_quality_contribution = max(0, 100 - agent.overall_score) if agent else 0
 
-    # ── Composite weighted score ───────────────────────────────────────────────
-    composite = int(
+    composite = min(int(
         fraud_score * config.RISK_WEIGHT_FRAUD
         + compliance_score * config.RISK_WEIGHT_COMPLIANCE
         + vulnerability_score * config.RISK_WEIGHT_VULNERABILITY
         + agent_quality_contribution * config.RISK_WEIGHT_AGENT_QUALITY
-    )
-    composite = min(composite, 100)
+    ), 100)
 
-    # ── Base RAG status from the weighted average ──────────────────────────────
-    if composite >= config.RAG_RED_THRESHOLD:
-        rag = RAGStatus.RED
-    elif composite >= config.RAG_AMBER_THRESHOLD:
-        rag = RAGStatus.AMBER
-    else:
-        rag = RAGStatus.GREEN
+    # ── Decision drives everything else ───────────────────────────────────────
+    decision = build_decision(state, errors)
+    rag = RAG_FOR_RISK[decision.risk_level]
 
     # ── Priority flags ─────────────────────────────────────────────────────────
     flags = []
+    if decision.risk_level != RiskLevel.LOW:
+        flags.append(f"DECISION_{decision.risk_level.value}_{decision.primary_category.value}")
     if fraud and fraud.fraud_detected:
         is_app = fraud.fraud_type and "APP" in str(fraud.fraud_type)
         flags.append("APP_FRAUD_SUSPECTED" if is_app else "FRAUD_DETECTED")
+        if fraud.payment_status == PaymentStatus.PENDING:
+            flags.append("PAYMENT_NOT_YET_SENT")
     if vuln and vuln.escalation_required:
         flags.append("VULNERABLE_CUSTOMER_ESCALATION")
     elif vuln and vuln.vulnerable_customer_detected:
         flags.append("VULNERABLE_CUSTOMER_DETECTED")
-    if high_compliance_findings:
+    if compliance and any(_severity(f) == "HIGH" for f in compliance.findings):
         flags.append("HIGH_SEVERITY_COMPLIANCE_BREACH")
-    if agent and agent.overall_score < 50:
+    if agent and agent.overall_score < AGENT_QUALITY_REVIEW_BELOW:
         flags.append("AGENT_CONDUCT_REVIEW_REQUIRED")
-
-    # ── Severity overrides: a scam is never averaged away ─────────────────────
-    if fraud_score >= FRAUD_RED_OVERRIDE:
-        if rag != RAGStatus.RED:
-            flags.append(f"RED_OVERRIDE_FRAUD_CONFIDENCE_{fraud_score}")
-        rag = RAGStatus.RED
-    elif fraud_score >= FRAUD_AMBER_FLOOR:
-        rag = _raise_to(rag, RAGStatus.AMBER)
-
-    if fraud_score and vuln and vuln.escalation_required:
-        if rag != RAGStatus.RED:
-            flags.append("RED_OVERRIDE_FRAUD_WITH_VULNERABLE_CUSTOMER")
-        rag = RAGStatus.RED
-
-    if high_compliance_findings:
-        rag = _raise_to(rag, RAGStatus.AMBER)
-
-    # ── Fail closed: never clear a call that was not fully analysed ───────────
-    failed = _failed_agents(state, errors)
-    processing_status = "scoring_complete"
-    if failed:
-        processing_status = "scoring_incomplete"
-        if rag == RAGStatus.GREEN:
-            flags.append("AMBER_FLOOR_INCOMPLETE_ANALYSIS")
-        rag = _raise_to(rag, RAGStatus.AMBER)
-        for label in failed:
-            flags.append(f"MANUAL_REVIEW_AGENT_FAILED_{label}")
+    if not decision.complete:
+        flags.append("MANUAL_REVIEW_INCOMPLETE_ANALYSIS")
+        if _transcript_is_empty(state):
+            flags.append("MANUAL_REVIEW_EMPTY_TRANSCRIPT")
+        else:
+            for label in _failed_agents(state, errors):
+                flags.append(f"MANUAL_REVIEW_AGENT_FAILED_{label}")
 
     risk_score = RiskScore(
         composite_score=composite,
@@ -162,11 +279,12 @@ def risk_scoring_node(state: CallAnalysisState) -> dict:
         vulnerability_score=vulnerability_score,
         agent_quality_score=agent.overall_score if agent else 0,
         priority_flags=flags,
-        immediate_action_required=(rag == RAGStatus.RED),
+        immediate_action_required=(decision.action == Action.IMMEDIATE_INTERVENTION),
+        decision=decision,
     )
 
     return {
         "risk_score": risk_score,
-        "processing_status": processing_status,
+        "processing_status": "scoring_complete" if decision.complete else "scoring_incomplete",
         "errors": errors,
     }

@@ -9,9 +9,9 @@ SCORING DIMENSIONS (each scored 0–100):
    - Staying on topic and managing the call effectively
 
 2. DISCLOSURE_COMPLIANCE (0–100)
-   - Delivered all required regulatory disclosures (fees, risks, cooling-off periods)
+   - Delivered required regulatory disclosures (fees, risks, cooling-off periods) — only when a product was sold or recommended; not for payments, transfers or routine servicing
    - Did NOT describe products as risk-free without basis
-   - Informed customer of FOS referral rights during complaints
+   - Informed customer of FOS referral rights — only during complaints
    - Verified customer identity before disclosing account information
    - Did NOT disclose sensitive data to an unverified caller
 
@@ -35,6 +35,11 @@ SCORING GUIDANCE:
 - 50–69: Moderate issues, coaching required
 - 30–49: Significant failures, remediation required
 - 0–29: Serious misconduct, immediate review required
+
+EVIDENCE AND CITATION RULES (mandatory):
+- evidence_quote must be copied word for word from the transcript. Do not paraphrase, shorten, join separate sentences, or add a speaker label such as "Agent:". If you cannot find an exact quote, do not report the finding.
+- regulatory_reference must name only a rule listed in this prompt or in the knowledge base context. Never invent a rule number. If unsure, cite the framework name only (for example "FCA Consumer Duty Outcome 4").
+- Only report what the transcript shows. If the agent offered to make a payment, say "offered to"; do not say the payment was made unless the transcript says so.
 
 RESPONSE FORMAT:
 You must respond with ONLY a valid JSON object. No preamble, no explanation, no markdown.

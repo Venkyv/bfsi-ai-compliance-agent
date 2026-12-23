@@ -38,6 +38,28 @@ def _build_prompt(template: str, transcript: str, kb_context: str = "") -> str:
     return prompt
 
 
+# ── Usage tracking (read by evals/run_evals.py) ───────────────────────────────
+
+_USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+
+
+def reset_usage() -> None:
+    for key in _USAGE:
+        _USAGE[key] = 0
+
+
+def get_usage() -> dict:
+    return dict(_USAGE)
+
+
+def _record_usage(response) -> None:
+    usage = getattr(response, "usage", None)
+    _USAGE["calls"] += 1
+    if usage is not None:
+        _USAGE["prompt_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+        _USAGE["completion_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
+
+
 # ── LLM call ───────────────────────────────────────────────────────────────────
 
 def _call_groq(prompt: str, retries: int = 3) -> str:
@@ -60,7 +82,8 @@ def _call_groq(prompt: str, retries: int = 3) -> str:
                     {"role": "user", "content": prompt},
                 ],
             )
-            return response.choices[0].message.content.strip()
+            _record_usage(response)
+            return (response.choices[0].message.content or "").strip()
 
         except RateLimitError as e:
             wait = 10
@@ -99,7 +122,8 @@ def _call_openrouter(prompt: str, retries: int = 3) -> str:
                     {"role": "user", "content": prompt},
                 ],
             )
-            return response.choices[0].message.content.strip()
+            _record_usage(response)
+            return (response.choices[0].message.content or "").strip()
 
         except Exception as e:
             msg = str(e)
